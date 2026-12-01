@@ -14,6 +14,12 @@ const api = axios.create({
 const TICKET_PIPELINE = '0';
 const TICKET_STAGE = '1';
 
+// Company "Price Code" (values like "a", "d", "n") and the product price
+// property for each code. Internal names confirmed in otr-wheel (21790164).
+const COMPANY_PRICE_CODE_PROP = 'pricecode';
+const PRICE_CODES = ['a', 'b', 'c', 'd', 'n', 'o', 'z'];
+const productPriceProp = (code) => `price_code_${code}_price`;
+
 exports.main = async (context) => {
   const params = context.parameters || {};
 
@@ -22,6 +28,7 @@ exports.main = async (context) => {
     if (params.action === 'categories') return await getCategories();
     if (params.action === 'submit') return await createTicket(params);
     if (params.action === 'searchProducts') return await searchProducts(params.term);
+    if (params.action === 'searchContacts') return await searchContacts(params.term, params.companyId);
     if (params.action === 'submitOrder') return await createOrderTicket(params);
     return fail(400, 'Unknown action.');
   } catch (error) {
@@ -43,7 +50,7 @@ async function searchCompanies(term) {
       { filters: [{ propertyName: 'domain', operator: 'CONTAINS_TOKEN', value: wildcard }] },
       { filters: [{ propertyName: 'arcustomercode', operator: 'CONTAINS_TOKEN', value: wildcard }] },
     ],
-    properties: ['name', 'domain', 'arcustomercode', 'email', 'address', 'address2'],
+    properties: ['name', 'domain', 'arcustomercode', 'address', 'address2', COMPANY_PRICE_CODE_PROP],
     sorts: [{ propertyName: 'name', direction: 'ASCENDING' }],
     limit: 20,
   });
@@ -53,7 +60,7 @@ async function searchCompanies(term) {
     name: r.properties.name,
     domain: r.properties.domain,
     code: r.properties.arcustomercode,
-    email: r.properties.email, // company "Email" property (commercient group)
+    priceCode: r.properties[COMPANY_PRICE_CODE_PROP] || '', // raw "Price Code" value
     street1: r.properties.address, // "Street Address"
     street2: r.properties.address2, // "Street Address 2"
   }));
@@ -127,7 +134,10 @@ async function searchProducts(term) {
       { filters: [{ propertyName: 'name', operator: 'CONTAINS_TOKEN', value: wildcard }] },
       { filters: [{ propertyName: 'description', operator: 'CONTAINS_TOKEN', value: wildcard }] },
     ],
-    properties: ['name', 'hs_sku', 'description', 'price', 'hs_cost_of_goods_sold', 'sp_alternate_uom'],
+    properties: [
+      'name', 'hs_sku', 'description', 'price', 'hs_cost_of_goods_sold', 'sp_alternate_uom',
+      ...PRICE_CODES.map(productPriceProp),
+    ],
     sorts: [{ propertyName: 'name', direction: 'ASCENDING' }],
     limit: 20,
   });
@@ -140,8 +150,82 @@ async function searchProducts(term) {
     price: r.properties.price,
     cost: r.properties.hs_cost_of_goods_sold,
     boxQty: r.properties.sp_alternate_uom, // Box Quantity
+    // Price per price code, e.g. { a: "12.50", d: null, ... }
+    codePrices: Object.fromEntries(PRICE_CODES.map((c) => [c, r.properties[productPriceProp(c)] ?? null])),
   }));
   return ok({ results });
+}
+
+// Contact type-ahead for Customer Email: contacts associated with the
+// selected company come first, then other contacts matching name or email.
+async function searchContacts(term, companyId) {
+  if (!term || term.length < 2) return fail(400, 'Search term is required.');
+  const t = term.trim();
+  const props = ['firstname', 'lastname', 'email'];
+  const toContact = (r, associated) => ({
+    id: r.id,
+    firstName: r.properties.firstname || '',
+    lastName: r.properties.lastname || '',
+    email: r.properties.email || '',
+    associated,
+  });
+
+  // 1. Contacts associated with the selected company, filtered by the term
+  let associated = [];
+  if (companyId) {
+    const assoc = await api.get(`/crm/v4/objects/companies/${companyId}/associations/contacts`, {
+      params: { limit: 500 },
+    });
+    const ids = (assoc.data.results || []).map((a) => String(a.toObjectId));
+    if (ids.length) {
+      const words = t.toLowerCase().split(/\s+/);
+      for (let i = 0; i < ids.length; i += 100) {
+        const { data } = await api.post('/crm/v3/objects/contacts/batch/read', {
+          properties: props,
+          inputs: ids.slice(i, i + 100).map((id) => ({ id })),
+        });
+        associated.push(
+          ...data.results
+            .filter((r) => {
+              const hay = [r.properties.firstname, r.properties.lastname, r.properties.email]
+                .filter(Boolean).join(' ').toLowerCase();
+              return words.every((w) => hay.includes(w));
+            })
+            .map((r) => toContact(r, true)),
+        );
+      }
+      associated.sort((a, b) =>
+        `${a.firstName} ${a.lastName}`.localeCompare(`${b.firstName} ${b.lastName}`),
+      );
+    }
+  }
+
+  // 2. Any other contact matching first name, last name, email, or "first last"
+  const w = (v) => `*${v}*`;
+  const filterGroups = [
+    { filters: [{ propertyName: 'firstname', operator: 'CONTAINS_TOKEN', value: w(t) }] },
+    { filters: [{ propertyName: 'lastname', operator: 'CONTAINS_TOKEN', value: w(t) }] },
+    { filters: [{ propertyName: 'email', operator: 'CONTAINS_TOKEN', value: w(t) }] },
+  ];
+  const parts = t.split(/\s+/);
+  if (parts.length > 1) {
+    filterGroups.push({
+      filters: [
+        { propertyName: 'firstname', operator: 'CONTAINS_TOKEN', value: w(parts[0]) },
+        { propertyName: 'lastname', operator: 'CONTAINS_TOKEN', value: w(parts.slice(1).join(' ')) },
+      ],
+    });
+  }
+  const { data } = await api.post('/crm/v3/objects/contacts/search', {
+    filterGroups,
+    properties: props,
+    sorts: [{ propertyName: 'lastname', direction: 'ASCENDING' }],
+    limit: 20,
+  });
+  const seen = new Set(associated.map((c) => c.id));
+  const others = data.results.filter((r) => !seen.has(r.id)).map((r) => toContact(r, false));
+
+  return ok({ results: [...associated.slice(0, 20), ...others] });
 }
 
 // Order Entry Request (OTR-6F-013): one ticket holding the full order,
@@ -168,13 +252,17 @@ async function createOrderTicket(p) {
     isNewContact = true;
   }
 
-  // 2. Create the ticket
+  // 2. Create the ticket. A blind ship address replaces the regular one.
+  const blindShipTo = (p.blindShipTo || '').trim();
+  const order = { ...p, blindShipTo, shipTo: blindShipTo ? '' : (p.shipTo || '').trim() };
   const who = p.customerName || p.customerNumber || 'Customer';
-  const subject = `Order Entry Request - ${who}${p.poNumber ? ` - PO ${p.poNumber}` : ''}`;
+  const subject =
+    `${blindShipTo ? 'BLIND SHIP - ' : ''}Order Entry Request - ${who}` +
+    `${p.poNumber ? ` - PO ${p.poNumber}` : ''}`;
   const ticket = await api.post('/crm/v3/objects/tickets', {
     properties: {
       subject,
-      content: orderSummary(p, lines),
+      content: orderSummary(order, lines),
       purchase_order_number: p.poNumber || '',
       order_branch: p.branch || '',
       hs_pipeline: TICKET_PIPELINE,
@@ -196,7 +284,9 @@ async function createOrderTicket(p) {
 // Plain-text copy of the whole form for the ticket description
 function orderSummary(p, lines) {
   const money = (n) => `$${Number(n || 0).toFixed(2)}`;
+  const blind = !!p.blindShipTo;
   const out = [
+    ...(blind ? ['*** BLIND SHIP ***', ''] : []),
     `ORDER ENTRY REQUEST AFT (${p.formId || 'OTR-6F-013'})`,
     '',
     `Customer ID/Name: ${p.customerName || ''}`,
@@ -207,15 +297,14 @@ function orderSummary(p, lines) {
     `Tax Number: ${p.taxNumber || ''}`,
     `Ship Date: ${p.shipDate || ''}`,
     `Sales Person: ${p.salesPerson || ''}`,
-    `Ship Via: ${p.shipVia || ''}`,
     `Shipping Terms: ${p.terms || ''}`,
-    `Ship To Address: ${p.shipTo || ''}`,
-    `Blind Ship To Address: ${p.blindShipTo || ''}`,
+    blind ? `Blind Ship To Address: ${p.blindShipTo}` : `Ship To Address: ${p.shipTo || ''}`,
     '',
     'LINE ITEMS',
   ];
   lines.forEach((l, i) => {
-    let detail = `   Qty ${l.qty} x ${money(l.price)} - discount ${money(l.discount)} = ${money(l.total)}`;
+    const price = l.price === null || l.price === undefined ? '(no price)' : money(l.price);
+    let detail = `   Qty ${l.qty} x ${price} - discount ${money(l.discount)} = ${money(l.total)}`;
     detail += ` | Cost ${money(l.cost)}`;
     if (l.color) detail += ` | Color: ${l.color}`;
     if (l.notes) detail += ` | Notes: ${l.notes}`;
