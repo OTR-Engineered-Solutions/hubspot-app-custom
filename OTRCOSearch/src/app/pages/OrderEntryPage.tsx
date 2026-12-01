@@ -62,10 +62,14 @@ interface Line {
   discount: number;
   color: string;
   notes: string;
+  priceCode: string; // line's price code ('a'...'z'), defaults to the customer's; '' if none
+  codePrices: Record<string, any> | null; // picked product's price per code; null if no product picked
 }
 
+const PRICE_CODE_OPTIONS = ['A', 'B', 'C', 'D', 'N', 'O', 'Z'].map((c) => ({ label: c, value: c.toLowerCase() }));
+
 let nextKey = 1;
-const blankLine = (): Line => ({
+const blankLine = (code: string | null = null): Line => ({
   key: nextKey++,
   partNumber: '',
   description: '',
@@ -76,6 +80,8 @@ const blankLine = (): Line => ({
   discount: 0,
   color: '',
   notes: '',
+  priceCode: code || '',
+  codePrices: null,
 });
 
 const num = (v: any) => (typeof v === 'number' && !isNaN(v) ? v : 0);
@@ -354,19 +360,23 @@ export const OrderEntryPage = () => {
 
   const updateLine = (key: number, patch: Partial<Line>) =>
     setLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
+  const priceCode = normalizePriceCode(company?.priceCode);
   const removeLine = (key: number) => {
-    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : [blankLine()]));
+    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : [blankLine(priceCode)]));
     if (activeLine === key) setActiveLine(null);
   };
-  const priceCode = normalizePriceCode(company?.priceCode);
   const pickProduct = (p: any) => {
     if (activeLine === null) return;
+    const line = lines.find((l) => l.key === activeLine);
+    const code = line?.priceCode || priceCode;
     updateLine(activeLine, {
       partNumber: p.sku || p.name || '',
       description: p.description || p.name || '',
       boxQty: p.boxQty ?? '',
-      // Price from the company's Price Code; blank if no code or no product price for it
-      price: priceForCode(p, priceCode),
+      // Price from the line's Price Code; blank if no code or no product price for it
+      priceCode: code || '',
+      codePrices: p.codePrices || null,
+      price: priceForCode(p, code),
       cost: num(Number(p.cost)),
     });
     setActiveLine(null);
@@ -384,11 +394,28 @@ export const OrderEntryPage = () => {
   // Picking a customer clears the chosen contact (pick one of theirs) and
   // refills Ship To Address from Street Address / Street Address 2, unless a
   // blind ship address is in use. Ship To stays editable.
+  // Lines move to the new customer's price code; lines with a picked product
+  // get their Price refilled from it (blank if no code or no product price).
   const pickCompany = (c: any) => {
     setCompany(c);
     setEmail('');
     if (!isBlind) setShipTo(companyAddress(c));
+    const code = normalizePriceCode(c?.priceCode);
+    setLines((prev) =>
+      prev.map((l) => ({
+        ...l,
+        priceCode: code || '',
+        price: l.codePrices ? priceForCode(l, code) : l.price,
+      })),
+    );
   };
+
+  // Line Price Code dropdown: refill that line's Price from the picked product
+  const changeLineCode = (l: Line, code: string) =>
+    updateLine(l.key, {
+      priceCode: code || '',
+      price: l.codePrices ? priceForCode(l, code || null) : l.price,
+    });
 
   // A blind ship address replaces Ship To Address; clearing it brings the
   // company address back.
@@ -504,6 +531,15 @@ export const OrderEntryPage = () => {
             label="Customer ID/Name"
             required
             placeholder="Search by company name, website, or OTR Customer Code"
+            description={
+              company
+                ? priceCode
+                  ? `Price Code: ${priceCode.toUpperCase()}`
+                  : company.priceCode && String(company.priceCode).trim()
+                    ? `Price Code: "${String(company.priceCode).trim()}" (not a valid code; prices left blank)`
+                    : 'Price Code: none (prices left blank)'
+                : undefined
+            }
             selectedValue={company ? company.name || '' : null}
             onPick={pickCompany}
           />
@@ -608,6 +644,7 @@ export const OrderEntryPage = () => {
               <TableHeader>Description</TableHeader>
               <TableHeader>Box Quantity</TableHeader>
               <TableHeader>Qty</TableHeader>
+              <TableHeader>Price Code</TableHeader>
               <TableHeader>Price</TableHeader>
               <TableHeader>Cost</TableHeader>
               <TableHeader>Discount</TableHeader>
@@ -640,6 +677,16 @@ export const OrderEntryPage = () => {
                 <TableCell>{l.boxQty}</TableCell>
                 <TableCell>
                   <NumberInput name={`qty-${l.key}`} label="" min={0} value={l.qty} onChange={(v: number) => updateLine(l.key, { qty: v })} />
+                </TableCell>
+                <TableCell>
+                  <Select
+                    name={`pricecode-${l.key}`}
+                    label=""
+                    placeholder="—"
+                    options={PRICE_CODE_OPTIONS}
+                    value={l.priceCode}
+                    onChange={(v: any) => changeLineCode(l, v)}
+                  />
                 </TableCell>
                 <TableCell>
                   <CurrencyInput name={`price-${l.key}`} label="" currency="USD" min={0} value={l.price} onChange={(v: number) => updateLine(l.key, { price: v })} />
@@ -722,7 +769,7 @@ export const OrderEntryPage = () => {
         )}
 
         <Box>
-          <Button variant="secondary" onClick={() => setLines((prev) => [...prev, blankLine()])}>
+          <Button variant="secondary" onClick={() => setLines((prev) => [...prev, blankLine(priceCode)])}>
             Add line
           </Button>
         </Box>
