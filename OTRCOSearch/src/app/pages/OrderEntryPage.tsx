@@ -46,14 +46,6 @@ const SALES_PEOPLE = toOptions([
   'AST', 'BHO', 'BLE', 'BSH', 'CBA', 'CBE', 'CRH', 'EHI', 'GSV',
   'GWH', 'MAR', 'MCO', 'MSK', 'NZA', 'SSU', 'TJE', 'ZPA',
 ]);
-const SHIP_VIA = [
-  ...toOptions([
-    'Dayton Freight', 'Dohrn', 'Estes', 'FedEx Freight', 'FedEx Ground', 'FedEx ND Air',
-    'NM Transfer', 'Old Dominion', 'UPS Freight', 'UPS Ground', 'UPS ND Air', 'USF Holland',
-    'XPO Logistics', 'YRC Freight',
-  ]),
-  { label: 'Other', value: OTHER },
-];
 const SHIPPING_TERMS = [
   ...toOptions(['PPD', 'PPD & ADD', 'COLLECT', 'CPU', '3RD PARTY BILL RT']),
   { label: 'Other', value: OTHER },
@@ -65,25 +57,31 @@ interface Line {
   description: string;
   boxQty: string;
   qty: number;
-  price: number;
+  price: number | undefined; // blank when no price-code price was found
   cost: number;
   discount: number;
   color: string;
   notes: string;
+  priceCode: string; // line's price code ('a'...'z'), defaults to the customer's; '' if none
+  codePrices: Record<string, any> | null; // picked product's price per code; null if no product picked
 }
 
+const PRICE_CODE_OPTIONS = ['A', 'B', 'C', 'D', 'N', 'O', 'Z'].map((c) => ({ label: c, value: c.toLowerCase() }));
+
 let nextKey = 1;
-const blankLine = (): Line => ({
+const blankLine = (code: string | null = null): Line => ({
   key: nextKey++,
   partNumber: '',
   description: '',
   boxQty: '',
   qty: 1,
-  price: 0,
+  price: undefined,
   cost: 0,
   discount: 0,
   color: '',
   notes: '',
+  priceCode: code || '',
+  codePrices: null,
 });
 
 const num = (v: any) => (typeof v === 'number' && !isNaN(v) ? v : 0);
@@ -91,11 +89,32 @@ const lineTotal = (l: Line) => num(l.qty) * num(l.price) - num(l.discount);
 const lineCost = (l: Line) => num(l.qty) * num(l.cost);
 const money = (n: number) =>
   n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+
+// Company Price Code values are free text ("a", " a", "Price Code A", ...).
+// Returns the lower-case code letter, or null if it isn't one of A/B/C/D/N/O/Z.
+const PRICE_CODES = ['a', 'b', 'c', 'd', 'n', 'o', 'z'];
+const normalizePriceCode = (raw: any): string | null => {
+  const v = String(raw ?? '')
+    .toLowerCase()
+    .replace(/price|code/g, '')
+    .replace(/[^a-z0-9]/g, '');
+  return PRICE_CODES.includes(v) ? v : null;
+};
+// The product's price for the company's code; undefined (blank) if either is missing
+const priceForCode = (product: any, code: string | null): number | undefined => {
+  if (!code) return undefined;
+  const raw = product?.codePrices?.[code];
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  const n = Number(raw);
+  return isNaN(n) ? undefined : n;
+};
+
 const formatDate = (d: any) =>
   d ? `${String(d.month + 1).padStart(2, '0')}/${String(d.date).padStart(2, '0')}/${d.year}` : '';
 
 // Runs a serverless search a short pause after the user stops typing
-const useTypeAhead = (action: string, term: string) => {
+const useTypeAhead = (action: string, term: string, extra: Record<string, any> = {}) => {
+  const extraKey = JSON.stringify(extra);
   const [results, setResults] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -111,7 +130,7 @@ const useTypeAhead = (action: string, term: string) => {
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
-        const res: any = await hubspot.serverless(FN, { parameters: { action, term: t } });
+        const res: any = await hubspot.serverless(FN, { parameters: { ...extra, action, term: t } });
         if (cancelled) return;
         if (res.body.success) {
           setResults(res.body.results);
@@ -129,7 +148,8 @@ const useTypeAhead = (action: string, term: string) => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [action, term]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [action, term, extraKey]);
 
   return { results, loading, error, clear: () => setResults([]) };
 };
@@ -225,6 +245,90 @@ const CompanySearchField = ({
   );
 };
 
+// Customer Email: search contacts by name or email. Contacts associated with
+// the selected company are listed first. Picking one fills the email.
+const ContactSearchField = ({
+  companyId,
+  email,
+  onPick,
+  onClear,
+}: {
+  companyId: string | null;
+  email: string;
+  onPick: (c: any) => void;
+  onClear: () => void;
+}) => {
+  const [term, setTerm] = useState('');
+  const search = useTypeAhead('searchContacts', email ? '' : term, { companyId: companyId || '' });
+
+  if (email) {
+    return (
+      <Flex direction="column" gap="xs">
+        <Input name="email" label="Customer Email" required readOnly value={email} />
+        <Box>
+          <Button variant="secondary" size="xs" onClick={onClear}>
+            Change contact
+          </Button>
+        </Box>
+      </Flex>
+    );
+  }
+
+  return (
+    <Flex direction="column" gap="xs">
+      <SearchInput
+        name="email"
+        label="Customer Email"
+        required
+        description={companyId ? "This customer's contacts are listed first." : 'Pick a customer first to see its contacts on top.'}
+        placeholder="Search contacts by name or email"
+        value={term}
+        onInput={(v: string) => setTerm(v)}
+        onChange={(v: string) => setTerm(v)}
+      />
+      {search.loading && <LoadingSpinner size="xs" label="Searching contacts" />}
+      {search.error && <Text variant="microcopy">Search failed: {search.error}</Text>}
+      {!search.loading && !search.error && term.trim().length >= 2 && search.results.length === 0 && (
+        <Text variant="microcopy">No contacts match. Try part of the name or email.</Text>
+      )}
+      {search.results.length > 0 && (
+        <Table bordered={true}>
+          <TableHead>
+            <TableRow>
+              <TableHeader>Name</TableHeader>
+              <TableHeader>Email</TableHeader>
+              <TableHeader>This customer</TableHeader>
+              <TableHeader> </TableHeader>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {search.results.map((c: any) => (
+              <TableRow key={c.id}>
+                <TableCell>{`${c.firstName} ${c.lastName}`.trim() || '(no name)'}</TableCell>
+                <TableCell>{c.email || '(no email)'}</TableCell>
+                <TableCell>{c.associated ? 'Yes' : ''}</TableCell>
+                <TableCell>
+                  <Button
+                    size="xs"
+                    disabled={!c.email}
+                    onClick={() => {
+                      setTerm('');
+                      search.clear();
+                      onPick(c);
+                    }}
+                  >
+                    Select
+                  </Button>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </Flex>
+  );
+};
+
 export const OrderEntryPage = () => {
   const app = useContext(AppContext);
   const portalId = app?.context?.portal?.id;
@@ -242,8 +346,6 @@ export const OrderEntryPage = () => {
   const [taxNumber, setTaxNumber] = useState('');
   const [shipDate, setShipDate] = useState<any>(null);
   const [salesPerson, setSalesPerson] = useState('');
-  const [shipVia, setShipVia] = useState('');
-  const [shipViaOther, setShipViaOther] = useState('');
   const [terms, setTerms] = useState('');
   const [termsOther, setTermsOther] = useState('');
   const [shipTo, setShipTo] = useState('');
@@ -258,17 +360,23 @@ export const OrderEntryPage = () => {
 
   const updateLine = (key: number, patch: Partial<Line>) =>
     setLines((prev) => prev.map((l) => (l.key === key ? { ...l, ...patch } : l)));
+  const priceCode = normalizePriceCode(company?.priceCode);
   const removeLine = (key: number) => {
-    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : [blankLine()]));
+    setLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : [blankLine(priceCode)]));
     if (activeLine === key) setActiveLine(null);
   };
   const pickProduct = (p: any) => {
     if (activeLine === null) return;
+    const line = lines.find((l) => l.key === activeLine);
+    const code = line?.priceCode || priceCode;
     updateLine(activeLine, {
       partNumber: p.sku || p.name || '',
       description: p.description || p.name || '',
       boxQty: p.boxQty ?? '',
-      price: num(Number(p.price)),
+      // Price from the line's Price Code; blank if no code or no product price for it
+      priceCode: code || '',
+      codePrices: p.codePrices || null,
+      price: priceForCode(p, code),
       cost: num(Number(p.cost)),
     });
     setActiveLine(null);
@@ -279,14 +387,43 @@ export const OrderEntryPage = () => {
   const marginAmt = orderTotal - totalCost;
   const marginPct = orderTotal ? (marginAmt / orderTotal) * 100 : 0;
 
-  // Picking a customer also fills Customer Email from the company's Email
-  // property; it stays editable, and is left alone if the company has none.
-  // Ship To Address is refilled from Street Address / Street Address 2 (second
-  // line only if set); blank if the company has no address. Stays editable.
+  const companyAddress = (c: any) =>
+    c ? [c.street1, c.street2].map((v: any) => (v || '').trim()).filter(Boolean).join('\n') : '';
+  const isBlind = blindShipTo.trim() !== '';
+
+  // Picking a customer clears the chosen contact (pick one of theirs) and
+  // refills Ship To Address from Street Address / Street Address 2, unless a
+  // blind ship address is in use. Ship To stays editable.
+  // Lines move to the new customer's price code; lines with a picked product
+  // get their Price refilled from it (blank if no code or no product price).
   const pickCompany = (c: any) => {
     setCompany(c);
-    if (c.email) setEmail(c.email);
-    setShipTo([c.street1, c.street2].map((v) => (v || '').trim()).filter(Boolean).join('\n'));
+    setEmail('');
+    if (!isBlind) setShipTo(companyAddress(c));
+    const code = normalizePriceCode(c?.priceCode);
+    setLines((prev) =>
+      prev.map((l) => ({
+        ...l,
+        priceCode: code || '',
+        price: l.codePrices ? priceForCode(l, code) : l.price,
+      })),
+    );
+  };
+
+  // Line Price Code dropdown: refill that line's Price from the picked product
+  const changeLineCode = (l: Line, code: string) =>
+    updateLine(l.key, {
+      priceCode: code || '',
+      price: l.codePrices ? priceForCode(l, code || null) : l.price,
+    });
+
+  // A blind ship address replaces Ship To Address; clearing it brings the
+  // company address back.
+  const changeBlindShipTo = (v: string) => {
+    const nowBlind = (v || '').trim() !== '';
+    if (nowBlind && !isBlind) setShipTo('');
+    if (!nowBlind && isBlind) setShipTo(companyAddress(company));
+    setBlindShipTo(v);
   };
 
   const resetForm = () => {
@@ -297,8 +434,6 @@ export const OrderEntryPage = () => {
     setTaxNumber('');
     setShipDate(null);
     setSalesPerson('');
-    setShipVia('');
-    setShipViaOther('');
     setTerms('');
     setTermsOther('');
     setShipTo('');
@@ -337,16 +472,15 @@ export const OrderEntryPage = () => {
           taxNumber: taxNumber.trim(),
           shipDate: formatDate(shipDate),
           salesPerson,
-          shipVia: shipVia === OTHER ? shipViaOther.trim() : shipVia,
           terms: terms === OTHER ? termsOther.trim() : terms,
-          shipTo: shipTo.trim(),
+          shipTo: isBlind ? '' : shipTo.trim(),
           blindShipTo: blindShipTo.trim(),
           instructions: instructions.trim(),
           lines: filledLines.map((l) => ({
             partNumber: l.partNumber.trim(),
             description: l.description.trim(),
             qty: num(l.qty),
-            price: num(l.price),
+            price: typeof l.price === 'number' && !isNaN(l.price) ? l.price : null,
             cost: num(l.cost),
             discount: num(l.discount),
             color: l.color.trim(),
@@ -397,6 +531,15 @@ export const OrderEntryPage = () => {
             label="Customer ID/Name"
             required
             placeholder="Search by company name, website, or OTR Customer Code"
+            description={
+              company
+                ? priceCode
+                  ? `Price Code: ${priceCode.toUpperCase()}`
+                  : company.priceCode && String(company.priceCode).trim()
+                    ? `Price Code: "${String(company.priceCode).trim()}" (not a valid code; prices left blank)`
+                    : 'Price Code: none (prices left blank)'
+                : undefined
+            }
             selectedValue={company ? company.name || '' : null}
             onPick={pickCompany}
           />
@@ -418,7 +561,12 @@ export const OrderEntryPage = () => {
         )}
 
         <Row>
-          <Input name="email" label="Customer Email" required value={email} onChange={(v: string) => setEmail(v)} />
+          <ContactSearchField
+            companyId={company ? company.id : null}
+            email={email}
+            onPick={(c: any) => setEmail(c.email)}
+            onClear={() => setEmail('')}
+          />
           <Input name="poNumber" label="Customer PO Number" value={poNumber} onChange={(v: string) => setPoNumber(v)} />
         </Row>
 
@@ -451,19 +599,6 @@ export const OrderEntryPage = () => {
         <Row>
           <Flex direction="column" gap="xs">
             <Select
-              name="shipVia"
-              label="Ship Via"
-              placeholder="Select a carrier"
-              options={SHIP_VIA}
-              value={shipVia}
-              onChange={(v: any) => setShipVia(v)}
-            />
-            {shipVia === OTHER && (
-              <Input name="shipViaOther" label="Other carrier" value={shipViaOther} onChange={(v: string) => setShipViaOther(v)} />
-            )}
-          </Flex>
-          <Flex direction="column" gap="xs">
-            <Select
               name="terms"
               label="Shipping Terms"
               placeholder="Select terms"
@@ -475,16 +610,26 @@ export const OrderEntryPage = () => {
               <Input name="termsOther" label="Other terms" value={termsOther} onChange={(v: string) => setTermsOther(v)} />
             )}
           </Flex>
+          <Text> </Text>
         </Row>
 
         <Row>
-          <TextArea name="shipTo" label="Ship To Address" rows={3} value={shipTo} onChange={(v: string) => setShipTo(v)} />
+          <TextArea
+            name="shipTo"
+            label="Ship To Address"
+            rows={3}
+            readOnly={isBlind}
+            description={isBlind ? 'Not used: this order ships to the Blind Ship To Address.' : undefined}
+            value={shipTo}
+            onChange={(v: string) => setShipTo(v)}
+          />
           <TextArea
             name="blindShipTo"
             label="Blind Ship To Address"
             rows={3}
+            description="If filled in, the order is marked BLIND SHIP and only this address goes on the ticket."
             value={blindShipTo}
-            onChange={(v: string) => setBlindShipTo(v)}
+            onChange={changeBlindShipTo}
           />
         </Row>
 
@@ -499,6 +644,7 @@ export const OrderEntryPage = () => {
               <TableHeader>Description</TableHeader>
               <TableHeader>Box Quantity</TableHeader>
               <TableHeader>Qty</TableHeader>
+              <TableHeader>Price Code</TableHeader>
               <TableHeader>Price</TableHeader>
               <TableHeader>Cost</TableHeader>
               <TableHeader>Discount</TableHeader>
@@ -531,6 +677,16 @@ export const OrderEntryPage = () => {
                 <TableCell>{l.boxQty}</TableCell>
                 <TableCell>
                   <NumberInput name={`qty-${l.key}`} label="" min={0} value={l.qty} onChange={(v: number) => updateLine(l.key, { qty: v })} />
+                </TableCell>
+                <TableCell>
+                  <Select
+                    name={`pricecode-${l.key}`}
+                    label=""
+                    placeholder="—"
+                    options={PRICE_CODE_OPTIONS}
+                    value={l.priceCode}
+                    onChange={(v: any) => changeLineCode(l, v)}
+                  />
                 </TableCell>
                 <TableCell>
                   <CurrencyInput name={`price-${l.key}`} label="" currency="USD" min={0} value={l.price} onChange={(v: number) => updateLine(l.key, { price: v })} />
@@ -582,7 +738,7 @@ export const OrderEntryPage = () => {
                   <TableRow>
                     <TableHeader>SKU</TableHeader>
                     <TableHeader>Name</TableHeader>
-                    <TableHeader>Price</TableHeader>
+                    <TableHeader>{priceCode ? `Price (code ${priceCode.toUpperCase()})` : 'Price (no price code)'}</TableHeader>
                     <TableHeader>Cost</TableHeader>
                     <TableHeader> </TableHeader>
                   </TableRow>
@@ -592,7 +748,7 @@ export const OrderEntryPage = () => {
                     <TableRow key={p.id}>
                       <TableCell>{p.sku || '—'}</TableCell>
                       <TableCell>{p.name || '—'}</TableCell>
-                      <TableCell>{p.price ? money(Number(p.price)) : '—'}</TableCell>
+                      <TableCell>{priceForCode(p, priceCode) !== undefined ? money(priceForCode(p, priceCode) as number) : '—'}</TableCell>
                       <TableCell>{p.cost ? money(Number(p.cost)) : '—'}</TableCell>
                       <TableCell>
                         <Button size="xs" onClick={() => pickProduct(p)}>
@@ -613,7 +769,7 @@ export const OrderEntryPage = () => {
         )}
 
         <Box>
-          <Button variant="secondary" onClick={() => setLines((prev) => [...prev, blankLine()])}>
+          <Button variant="secondary" onClick={() => setLines((prev) => [...prev, blankLine(priceCode)])}>
             Add line
           </Button>
         </Box>
